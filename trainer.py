@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from runtime_env import configure_openmp_runtime
+from runtime_env import configure_numeric_threads
 
-configure_openmp_runtime()
+configure_numeric_threads()
 
 import json
 import hashlib
@@ -39,15 +39,9 @@ except Exception:
 
 from config import ExportConfig, TrainConfig
 from data_pipeline import StationSplitData
-from metrics_losses import calc_r2_nse, calc_station_metrics, classify_performance_group
+from metrics_losses import calc_station_metrics, classify_performance_group
 import model_pbm
-from model_pbm import (
-    active_sim_backend,
-    parameter_names,
-    simulate_station_population_with_unit_params,
-    simulate_station_series,
-    simulate_station_with_unit_params,
-)
+from model_pbm import OUTPUT_NAMES, PARAM_NAMES, PROCESS_OUTPUTS, Q_INDEX, physical_population, population_loss, simulate
 
 
 METRIC_KEYS: Tuple[str, ...] = (
@@ -63,6 +57,10 @@ METRIC_KEYS: Tuple[str, ...] = (
 
 
 INVALID_LOSS = 1.0e12
+
+
+class UnusableTrainingData(ValueError):
+    """训练观测不足，或 NSE 分母无法定义。"""
 
 
 @dataclass
@@ -103,80 +101,8 @@ def _trim_warmup(
     if n <= 0:
         return pred_arr[:0], obs_arr[:0], date_arr[:0]
 
-    cut = int(warmup_days) if n > int(warmup_days) else 0
+    cut = int(warmup_days)
     return pred_arr[cut:n], obs_arr[cut:n], date_arr[cut:n]
-
-
-def _objective_loss(pred: np.ndarray, obs: np.ndarray, objective_mode: str) -> float:
-    p = np.asarray(pred, dtype=np.float64).reshape(-1)
-    o = np.asarray(obs, dtype=np.float64).reshape(-1)
-    valid = np.isfinite(p) & np.isfinite(o)
-    if not bool(np.any(valid)):
-        return float(INVALID_LOSS)
-
-    p = p[valid]
-    o = o[valid]
-    if p.size < 2:
-        return float(INVALID_LOSS)
-
-    if objective_mode == "nse":
-        nse = float(calc_r2_nse(pred=p, obs=o))
-        if not np.isfinite(nse):
-            return float(INVALID_LOSS)
-        return float(1.0 - nse)
-
-    return float(np.mean((p - o) ** 2))
-
-
-def _objective_loss_batch(pred_batch: np.ndarray, obs: np.ndarray, objective_mode: str) -> np.ndarray:
-    pred_arr = np.asarray(pred_batch, dtype=np.float64)
-    if pred_arr.ndim == 1:
-        pred_arr = pred_arr.reshape(1, -1)
-    if pred_arr.ndim != 2:
-        raise ValueError(f"pred_batch must be a 2D array, got {tuple(pred_arr.shape)}")
-
-    obs_arr = np.asarray(obs, dtype=np.float64).reshape(-1)
-    n = min(pred_arr.shape[1], obs_arr.size)
-    if n <= 0:
-        return np.full(pred_arr.shape[0], float(INVALID_LOSS), dtype=np.float64)
-
-    pred_arr = pred_arr[:, :n]
-    obs_arr = obs_arr[:n]
-
-    valid = np.isfinite(pred_arr) & np.isfinite(obs_arr[None, :])
-    valid_count = np.sum(valid, axis=1)
-    enough = valid_count >= 2
-
-    losses = np.full(pred_arr.shape[0], float(INVALID_LOSS), dtype=np.float64)
-    if not bool(np.any(enough)):
-        return losses
-
-    diff = np.where(valid, pred_arr - obs_arr[None, :], 0.0)
-    sse = np.sum(diff * diff, axis=1, dtype=np.float64)
-
-    if objective_mode == "nse":
-        obs_sum = np.sum(np.where(valid, obs_arr[None, :], 0.0), axis=1, dtype=np.float64)
-        obs_mean = np.divide(
-            obs_sum,
-            np.maximum(valid_count, 1),
-            out=np.zeros_like(obs_sum, dtype=np.float64),
-            where=valid_count > 0,
-        )
-        centered = np.where(valid, obs_arr[None, :] - obs_mean[:, None], 0.0)
-        sst = np.sum(centered * centered, axis=1, dtype=np.float64)
-        ok = enough & np.isfinite(sse) & np.isfinite(sst) & (sst > 1.0e-12)
-        losses[ok] = sse[ok] / sst[ok]
-        return losses
-
-    mse = np.divide(
-        sse,
-        np.maximum(valid_count, 1),
-        out=np.full_like(sse, float(INVALID_LOSS), dtype=np.float64),
-        where=valid_count > 0,
-    )
-    ok = enough & np.isfinite(mse)
-    losses[ok] = mse[ok]
-    return losses
 
 
 def _safe_eigh(cov: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -203,7 +129,7 @@ def _run_cma_es(
     on_iteration: Optional[Callable[[int, int, float, float, float], None]] = None,
     on_eval: Optional[Callable[[int, int, int, int], None]] = None,
 ) -> Tuple[np.ndarray, float, List[Dict[str, float]], int, int]:
-    lam = max(4, int(population_size))
+    lam = int(population_size)
     mu = lam // 2
 
     weights = np.log(mu + 0.5) - np.log(np.arange(1, mu + 1, dtype=np.float64))
@@ -371,6 +297,8 @@ def _run_cma_with_restarts(
     restarts: int,
     init_mean: Optional[np.ndarray],
     progress_print_every: int,
+    initial_spread: float,
+    restart_spread: float,
     progress_prefix: str,
     phase_label: str,
     progress_hook: Optional[Callable[[int, int, int, float, float, float], None]] = None,
@@ -389,9 +317,9 @@ def _run_cma_with_restarts(
         if restart == 0 and init_mean is not None:
             start_mean = np.clip(np.asarray(init_mean, dtype=np.float64).reshape(dim), 0.0, 1.0)
         elif best_unit is not None:
-            start_mean = np.clip(best_unit + 0.08 * rng.standard_normal(dim), 0.0, 1.0)
+            start_mean = np.clip(best_unit + restart_spread * rng.standard_normal(dim), 0.0, 1.0)
         else:
-            start_mean = np.clip(0.5 + 0.15 * rng.standard_normal(dim), 0.0, 1.0)
+            start_mean = np.clip(0.5 + initial_spread * rng.standard_normal(dim), 0.0, 1.0)
 
         prefix = f"{progress_prefix} [{phase_label} R{restart + 1}]"
 
@@ -420,9 +348,9 @@ def _run_cma_with_restarts(
 
         cand_unit, cand_loss, hist_rows, evals, gens = _run_cma_es(
             objective_fn=objective_fn,
-            objective_batch_fn=objective_batch_fn if use_batch_eval else None,
+            objective_batch_fn=objective_batch_fn,
             dim=dim,
-            seed=int(seed),
+            rng=rng,
             population_size=population_size,
             max_iterations=max_iterations,
             sigma0=float(sigma),
@@ -430,9 +358,8 @@ def _run_cma_with_restarts(
             init_mean=start_mean,
             progress_print_every=int(progress_print_every),
             progress_prefix=prefix,
-            phase_label=phase_label,
-            progress_hook=_on_iteration,
-            eval_hook=_on_eval,
+            on_iteration=_on_iteration,
+            on_eval=_on_eval,
         )
 
         total_evals += int(evals)
@@ -444,7 +371,7 @@ def _run_cma_with_restarts(
             h["Restart"] = int(restart + 1)
             history_rows.append(h)
 
-        if np.isfinite(cand_loss) and cand_loss < best_loss:
+        if np.isfinite(cand_loss) and cand_loss < min(best_loss, INVALID_LOSS):
             best_loss = float(cand_loss)
             best_unit = cand_unit.copy()
 
@@ -455,34 +382,30 @@ def _build_station_payload(
     station: StationSplitData,
     objective_mode: str,
     warmup_days: int,
+    bounds: np.ndarray,
 ) -> Tuple[Callable[[np.ndarray], float], Callable[[np.ndarray], np.ndarray]]:
-    forcings_train = np.ascontiguousarray(np.asarray(station.train_forcings, dtype=np.float32), dtype=np.float32)
-    obs_train = np.asarray(station.train_qobs, dtype=np.float64).reshape(-1)
-    date_train = np.asarray(station.train_dates)
-    n_ref = min(int(forcings_train.shape[0]), int(obs_train.size), int(date_train.size))
-    obs_ref = obs_train[:n_ref]
+    forcing = np.ascontiguousarray(station.train_forcings, dtype=np.float64)
+    obs = np.ascontiguousarray(station.train_qobs, dtype=np.float64)
+    mask = np.isfinite(obs)
+    mask[:warmup_days] = False
+    valid = obs[mask]
+    if valid.size < 2:
+        raise UnusableTrainingData("Training requires at least two observed runoff days after warm-up.")
+    if objective_mode == "nse":
+        denominator = float(np.sum((valid - valid.mean()) ** 2))
+        if not np.isfinite(denominator) or denominator <= 1e-12:
+            raise UnusableTrainingData("Training NSE requires finite, nonconstant observed runoff.")
+    else:
+        denominator = float(valid.size)
 
-    def _obj_batch(unit_params_batch: np.ndarray) -> np.ndarray:
-        pred_train = simulate_station_population_with_unit_params(
-            forcings=forcings_train,
-            f_veg=station.f_veg,
-            unit_params_batch=unit_params_batch,
-        )
+    def objective_batch(unit: np.ndarray) -> np.ndarray:
+        population = physical_population(unit, bounds)
+        return population_loss(forcing, population, station.f_veg, obs, mask, denominator)
 
-        n = min(int(pred_train.shape[1]), int(n_ref))
-        if n <= 0:
-            return np.full(int(pred_train.shape[0]), float(INVALID_LOSS), dtype=np.float64)
+    def objective(unit: np.ndarray) -> float:
+        return float(objective_batch(np.asarray(unit).reshape(1, -1))[0])
 
-        cut = int(warmup_days) if n > int(warmup_days) else 0
-        pred_cut = pred_train[:, cut:n]
-        obs_cut = obs_ref[cut:n]
-        return _objective_loss_batch(pred_batch=pred_cut, obs=obs_cut, objective_mode=objective_mode)
-
-    def _obj(unit_params: np.ndarray) -> float:
-        loss = _obj_batch(np.asarray(unit_params, dtype=np.float64).reshape(1, -1))
-        return float(loss[0]) if loss.size > 0 else float(INVALID_LOSS)
-
-    return _obj, _obj_batch
+    return objective, objective_batch
 
 
 def _calibrate_single_station(
@@ -494,9 +417,8 @@ def _calibrate_single_station(
     config_hash: str,
     station_hash: str,
 ) -> Dict[str, object]:
-    _configure_worker_torch_threads(cfg_dict)
     objective_mode = _normalize_objective(str(cfg_dict["objective"]))
-    dim = len(parameter_names())
+    dim = len(PARAM_NAMES)
 
     row: Dict[str, object] = {
         "Station_ID": station.station_id,
@@ -522,6 +444,7 @@ def _calibrate_single_station(
             station=station,
             objective_mode=objective_mode,
             warmup_days=int(cfg_dict["warmup_days"]),
+            bounds=np.asarray(cfg_dict["bounds"]),
         )
         use_batch_eval = bool(cfg_dict.get("enable_population_batch_eval", True))
 
@@ -546,6 +469,8 @@ def _calibrate_single_station(
             init_mean=cluster_init_mean,
             progress_print_every=print_every,
             progress_prefix=prefix,
+            initial_spread=float(cfg_dict["initial_spread"]),
+            restart_spread=float(cfg_dict["restart_spread"]),
             phase_label="station_main",
         )
 
@@ -555,8 +480,8 @@ def _calibrate_single_station(
 
         # If no valid solution was found, retry once with increased search budget.
         if (best_unit is None or not np.isfinite(best_loss)) and bool(cfg_dict["cma_retry_failed"]):
-            retry_pop = max(pop + 2, int(np.ceil(pop * float(cfg_dict["cma_retry_population_scale"]))))
-            retry_iters = max(iters + 10, int(np.ceil(iters * float(cfg_dict["cma_retry_iteration_scale"]))))
+            retry_pop = int(np.ceil(pop * float(cfg_dict["cma_retry_population_scale"])))
+            retry_iters = int(np.ceil(iters * float(cfg_dict["cma_retry_iteration_scale"])))
 
             retry_unit, retry_loss, retry_hist, retry_evals, retry_gens = _run_cma_with_restarts(
                 objective_fn=objective_fn,
@@ -566,11 +491,13 @@ def _calibrate_single_station(
                 population_size=retry_pop,
                 max_iterations=retry_iters,
                 sigma=sigma,
-                patience=max(patience, 10),
+                patience=patience,
                 restarts=1,
                 init_mean=cluster_init_mean,
                 progress_print_every=print_every,
                 progress_prefix=prefix,
+                initial_spread=float(cfg_dict["initial_spread"]),
+                restart_spread=float(cfg_dict["restart_spread"]),
                 phase_label="station_retry",
             )
             history_records.extend(retry_hist)
@@ -584,39 +511,43 @@ def _calibrate_single_station(
         if best_unit is None or (not np.isfinite(best_loss)):
             raise RuntimeError("CMA-ES did not obtain a valid solution")
 
-        train_pred, best_physical = simulate_station_with_unit_params(
-            forcings=station.train_forcings,
-            f_veg=station.f_veg,
-            unit_params=best_unit,
+        physical = physical_population(best_unit.reshape(1, -1), np.asarray(cfg_dict["bounds"]))[0]
+        best_physical = dict(zip(PARAM_NAMES, physical))
+        forcing = np.concatenate((station.train_forcings, station.val_forcings, station.test_forcings))
+        # 冻结率定参数后整段回放，保留两道时段边界的全部状态。
+        daily = simulate(forcing, physical, station.f_veg)
+        residual = daily[:, OUTPUT_NAMES.index("balance_residual")]
+        daily_max = float(np.max(np.abs(residual)))
+        cumulative = float(
+            np.sum(forcing[:, 0] - daily[:, Q_INDEX] - daily[:, OUTPUT_NAMES.index("et_total")],
+                   dtype=np.float64) - daily[-1, OUTPUT_NAMES.index("s_total")]
         )
-        val_pred = simulate_station_series(
-            forcings=station.val_forcings,
-            f_veg=station.f_veg,
-            physical_params=best_physical,
-        )
-        test_pred = simulate_station_series(
-            forcings=station.test_forcings,
-            f_veg=station.f_veg,
-            physical_params=best_physical,
-        )
+        if (not np.isfinite(daily).all() or daily_max > cfg_dict["daily_balance_tolerance_mm"]
+                or abs(cumulative) > cfg_dict["cumulative_balance_tolerance_mm"]):
+            raise RuntimeError("Daily or cumulative water-balance residual exceeds configured tolerance.")
+        row["Balance_Daily_Max_Abs_mm"] = daily_max
+        row["Balance_Cumulative_mm"] = cumulative
+        train_end = len(station.train_forcings)
+        val_end = train_end + len(station.val_forcings)
+        train_pred, val_pred, test_pred = np.split(daily[:, Q_INDEX], (train_end, val_end))
 
-        train_met, p_train, o_train, d_train, n_train = _metrics_with_warmup(
+        train_met, _, _, _, n_train = _metrics_with_warmup(
             pred=train_pred,
             obs=station.train_qobs,
             dates=station.train_dates,
             warmup_days=int(cfg_dict["warmup_days"]),
         )
-        val_met, p_val, o_val, d_val, n_val = _metrics_with_warmup(
+        val_met, _, _, _, n_val = _metrics_with_warmup(
             pred=val_pred,
             obs=station.val_qobs,
             dates=station.val_dates,
-            warmup_days=int(cfg_dict["warmup_days"]),
+            warmup_days=0,
         )
-        test_met, p_test, o_test, d_test, n_test = _metrics_with_warmup(
+        test_met, _, _, _, n_test = _metrics_with_warmup(
             pred=test_pred,
             obs=station.test_qobs,
             dates=station.test_dates,
-            warmup_days=int(cfg_dict["warmup_days"]),
+            warmup_days=0,
         )
 
         row["Best_Loss"] = float(best_loss)
@@ -643,48 +574,37 @@ def _calibrate_single_station(
         for k, v in best_physical.items():
             param_row[k] = float(v)
 
-        if p_test.size > 0:
-            date_test = pd.to_datetime(d_test, errors="coerce")
-            for i in range(int(p_test.size)):
-                if pd.isna(date_test[i]):
-                    continue
-                test_ts_records.append(
-                    {
-                        "Station_ID": station.station_id,
-                        "Cluster_ID": int(station.cluster_id),
-                        "Performance_Group": str(perf_group),
-                        "Date": date_test[i],
-                        "Obs": float(o_test[i]),
-                        "Pred": float(p_test[i]),
-                    }
-                )
-
-        for phase, pred_seq, obs_seq, date_seq in (
-            ("Train", p_train, o_train, d_train),
-            ("Val", p_val, o_val, d_val),
-        ):
-            if pred_seq.size <= 0:
-                continue
-            date_arr = pd.to_datetime(date_seq, errors="coerce")
-            for i in range(int(pred_seq.size)):
-                if pd.isna(date_arr[i]):
-                    continue
-                train_val_ts_records.append(
-                    {
-                        "Station_ID": station.station_id,
-                        "Cluster_ID": int(station.cluster_id),
-                        "Performance_Group": str(perf_group),
-                        "Phase": str(phase),
-                        "Date": date_arr[i],
-                        "Obs": float(obs_seq[i]),
-                        "Pred": float(pred_seq[i]),
-                    }
-                )
+        all_dates = np.concatenate((station.train_dates, station.val_dates, station.test_dates))
+        all_obs = np.concatenate((station.train_qobs, station.val_qobs, station.test_qobs))
+        record_base = {
+            "Station_ID": station.station_id, "Cluster_ID": int(station.cluster_id),
+            "Performance_Group": perf_group, "Config_Hash": config_hash, "Station_Data_Hash": station_hash,
+        }
+        for idx, (date, obs, daily_values) in enumerate(zip(all_dates, all_obs, daily)):
+            phase = "Train"
+            if idx < cfg_dict["warmup_days"]:
+                phase = "Warmup"
+            elif idx >= val_end:
+                phase = "Test"
+            elif idx >= train_end:
+                phase = "Val"
+            record = {
+                **record_base, "Phase": phase, "Date": pd.Timestamp(date),
+                "Obs": float(obs), "Pred": daily_values[Q_INDEX], "P": forcing[idx, 0],
+                **dict(zip(OUTPUT_NAMES, daily_values)),
+            }
+            if phase == "Test":
+                test_ts_records.append(record)
+            else:
+                train_val_ts_records.append(record)
 
     except Exception as exc:
         row["Performance_Group"] = "Failed"
         row["Status"] = f"failed: {type(exc).__name__}"
         row["Message"] = str(exc)
+        param_row = None
+        test_ts_records.clear()
+        train_val_ts_records.clear()
         row["Train_N"] = 0
         row["Val_N"] = 0
         row["Test_N"] = 0
@@ -708,7 +628,6 @@ def _calibrate_single_station(
 
 
 def _station_worker(payload: Dict[str, object]) -> Dict[str, object]:
-    _configure_worker_torch_threads(payload.get("cfg_dict", {}))
     return _calibrate_single_station(
         station=payload["station"],
         cfg_dict=payload["cfg_dict"],
@@ -742,14 +661,14 @@ def _build_cluster_objectives(
     subset: List[StationSplitData],
     objective_mode: str,
     warmup_days: int,
+    bounds: np.ndarray,
 ) -> Tuple[Callable[[np.ndarray], float], Callable[[np.ndarray], np.ndarray]]:
     station_batch_fns: List[Callable[[np.ndarray], np.ndarray]] = []
-    for st in subset:
-        _, batch_fn = _build_station_payload(
-            station=st,
-            objective_mode=objective_mode,
-            warmup_days=int(warmup_days),
-        )
+    for station in subset:
+        try:
+            _, batch_fn = _build_station_payload(station, objective_mode, warmup_days, bounds)
+        except UnusableTrainingData:
+            continue
         station_batch_fns.append(batch_fn)
 
     def _cluster_obj_batch(unit_params_batch: np.ndarray) -> np.ndarray:
@@ -798,11 +717,11 @@ def _run_cluster_pretrain(
     progress_hook: Optional[Callable[[int, int, int, float, float, float], None]] = None,
     eval_hook: Optional[Callable[[int, int, int, int, int], None]] = None,
 ) -> Tuple[Optional[np.ndarray], float, List[Dict[str, object]], int, int]:
-    _configure_worker_torch_threads(cfg_dict)
     objective_fn, objective_batch_fn = _build_cluster_objectives(
         subset=subset,
         objective_mode=objective_mode,
         warmup_days=int(cfg_dict["warmup_days"]),
+        bounds=np.asarray(cfg_dict["bounds"]),
     )
     use_batch_eval = bool(cfg_dict.get("enable_population_batch_eval", True))
 
@@ -819,6 +738,8 @@ def _run_cluster_pretrain(
         init_mean=np.full(dim, 0.5, dtype=np.float64),
         progress_print_every=int(progress_print_every),
         progress_prefix=f"[WarmStart Cluster {cluster_id}]",
+        initial_spread=float(cfg_dict["initial_spread"]),
+        restart_spread=float(cfg_dict["restart_spread"]),
         phase_label="cluster_pretrain",
         progress_hook=progress_hook,
         eval_hook=eval_hook,
@@ -826,7 +747,6 @@ def _run_cluster_pretrain(
 
 
 def _cluster_pretrain_worker(payload: Dict[str, object]) -> Dict[str, object]:
-    _configure_worker_torch_threads(payload.get("cfg_dict", {}))
     cluster_id = int(payload["cluster_id"])
     subset = payload["subset"]
     cfg_dict = payload["cfg_dict"]
@@ -863,7 +783,7 @@ def _build_cluster_warmstarts(
         return {}, []
 
     objective_mode = _normalize_objective(str(cfg_dict["objective"]))
-    dim = len(parameter_names())
+    dim = len(PARAM_NAMES)
     rng = np.random.default_rng(int(cfg_dict["seed"]) + 77)
 
     cluster_to_stations: Dict[int, List[StationSplitData]] = {}
@@ -1099,24 +1019,6 @@ def _safe_float(x: object) -> float:
         return float("nan")
 
 
-def _configure_worker_torch_threads(cfg_dict: Dict[str, object]) -> None:
-    num_threads = int(cfg_dict.get("worker_torch_num_threads", 1))
-    num_interop = int(cfg_dict.get("worker_torch_num_interop_threads", 1))
-    try:
-        import torch
-
-        if num_threads > 0:
-            torch.set_num_threads(int(num_threads))
-        if num_interop > 0:
-            try:
-                torch.set_num_interop_threads(int(num_interop))
-            except RuntimeError:
-                # interop thread pool may have been initialized in some contexts; keep defaults then.
-                pass
-    except Exception:
-        pass
-
-
 def _hash_dict(payload: Dict[str, object]) -> str:
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -1145,7 +1047,7 @@ def _station_data_hash(station: StationSplitData) -> str:
         hasher.update(np.asarray(v, dtype=np.int64).tobytes())
 
     def _upd_f(arr: np.ndarray) -> None:
-        x = np.asarray(arr, dtype=np.float32)
+        x = np.asarray(arr, dtype=np.float64)
         hasher.update(np.asarray(x.shape, dtype=np.int64).tobytes())
         hasher.update(x.tobytes(order="C"))
 
@@ -1166,9 +1068,26 @@ def run_stationwise_cmaes(
     station_data: List[StationSplitData],
     train_cfg: TrainConfig,
     export_cfg: ExportConfig,
+    bounds: np.ndarray,
 ) -> CalibrationArtifacts:
     objective_mode = _normalize_objective(train_cfg.objective)
-    sim_backend = active_sim_backend()
+    if train_cfg.seed < 0 or train_cfg.warmup_days < 0 or train_cfg.cma_population_size < 2:
+        raise ValueError("Check seed, warm-up length and CMA-ES population size.")
+    if min(train_cfg.cma_max_iterations, train_cfg.cma_patience, train_cfg.cma_restarts) < 1:
+        raise ValueError("CMA-ES iteration, patience and restart counts must be positive.")
+    if any(not 0 < n < float("inf") for n in (
+            train_cfg.cma_sigma, train_cfg.daily_balance_tolerance_mm, train_cfg.cumulative_balance_tolerance_mm)):
+        raise ValueError("CMA sigma and balance tolerances must be positive and finite.")
+    if any(not 0 <= n < float("inf") for n in (train_cfg.initial_spread, train_cfg.restart_spread)):
+        raise ValueError("Initialization spreads must be nonnegative and finite.")
+    if train_cfg.enable_cluster_warmstart and (train_cfg.cluster_pretrain_population_size < 2 or min(
+            train_cfg.cluster_pretrain_max_iterations, train_cfg.cluster_pretrain_patience,
+            train_cfg.cluster_pretrain_station_sample) < 1):
+        raise ValueError("Configure the cluster pretraining budget when warm start is enabled.")
+    if train_cfg.cma_retry_failed and any(not 1 < n < float("inf") for n in (
+            train_cfg.cma_retry_population_scale, train_cfg.cma_retry_iteration_scale)):
+        raise ValueError("Retry factors must be finite and greater than one.")
+    sim_backend = "numba"
     out_dir = Path(export_cfg.results_root)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1187,13 +1106,16 @@ def run_stationwise_cmaes(
     workers = _resolve_num_workers(train_cfg.num_workers)
     cfg_dict: Dict[str, object] = {
         "seed": int(train_cfg.seed),
+        "bounds": bounds.tolist(),
+        "initial_spread": train_cfg.initial_spread,
+        "restart_spread": train_cfg.restart_spread,
+        "daily_balance_tolerance_mm": train_cfg.daily_balance_tolerance_mm,
+        "cumulative_balance_tolerance_mm": train_cfg.cumulative_balance_tolerance_mm,
         "num_workers": int(workers),
         "objective": str(objective_mode),
         "warmup_days": int(train_cfg.warmup_days),
-        "nse_screen_threshold": float(train_cfg.nse_screen_threshold),
         "progress_print_every_generation": int(train_cfg.progress_print_every_generation),
         "resume_skip_completed": bool(train_cfg.resume_skip_completed),
-        "resume_require_hash_match": bool(train_cfg.resume_require_hash_match),
         "enable_cluster_warmstart": bool(train_cfg.enable_cluster_warmstart),
         "cluster_pretrain_population_size": int(train_cfg.cluster_pretrain_population_size),
         "cluster_pretrain_max_iterations": int(train_cfg.cluster_pretrain_max_iterations),
@@ -1202,8 +1124,6 @@ def run_stationwise_cmaes(
         "warmstart_use_process_pool": bool(train_cfg.warmstart_use_process_pool),
         "warmstart_workers": int(train_cfg.warmstart_workers),
         "enable_population_batch_eval": bool(train_cfg.enable_population_batch_eval),
-        "worker_torch_num_threads": int(train_cfg.worker_torch_num_threads),
-        "worker_torch_num_interop_threads": int(train_cfg.worker_torch_num_interop_threads),
         "cma_population_size": int(train_cfg.cma_population_size),
         "cma_max_iterations": int(train_cfg.cma_max_iterations),
         "cma_sigma": float(train_cfg.cma_sigma),
@@ -1217,34 +1137,34 @@ def run_stationwise_cmaes(
         "trainer.py": _file_content_hash(__file__),
         "model_pbm.py": _file_content_hash(model_pbm.__file__),
     }
+    if len({s.station_id for s in station_list}) != len(station_list):
+        raise ValueError("Cannot calibrate duplicate station IDs.")
+    station_hash_map = {str(s.station_id): _station_data_hash(s) for s in station_list}
+    calibration_keys = set(cfg_dict) - {
+        "num_workers", "warmstart_workers", "warmstart_use_process_pool",
+        "progress_print_every_generation", "resume_skip_completed",
+    }
     config_hash = _hash_dict(
         {
-            "cfg": cfg_dict,
-            "param_names": parameter_names(),
+            "cfg": {key: cfg_dict[key] for key in calibration_keys},
+            "warmstart_cohort": station_hash_map if train_cfg.enable_cluster_warmstart else None,
+            "param_names": PARAM_NAMES,
             "code_hashes": code_hashes,
-            "version": "pbm-upper-bound-v3",
+            "version": "six-store-seven-process-v1",
         }
     )
-
-    station_hash_map: Dict[str, str] = {str(s.station_id): _station_data_hash(s) for s in station_list}
 
     total_station = int(len(station_list))
     print("=" * 72)
     print("Station-wise PBM CMA-ES Calibration (Efficiency Mode)")
     print(f"Objective={objective_mode.upper()} | Stations={total_station} | Workers={workers}")
-    print(f"Simulation backend={sim_backend} | Requested={os.environ.get('PBM_SIM_BACKEND', 'auto')}")
+    print(f"Simulation backend={sim_backend}")
     print(f"Cluster warmstart={bool(train_cfg.enable_cluster_warmstart)}")
     print(
         f"Batch eval={bool(train_cfg.enable_population_batch_eval)} | "
         f"WarmStart pool={bool(train_cfg.warmstart_use_process_pool)}"
     )
-    print(
-        f"Worker torch threads={int(train_cfg.worker_torch_num_threads)} | "
-        f"interop={int(train_cfg.worker_torch_num_interop_threads)}"
-    )
-    print(f"Resume skip={bool(train_cfg.resume_skip_completed)} | Strict hash={bool(train_cfg.resume_require_hash_match)}")
-    print(f"Config hash={config_hash[:12]}...")
-    print("=" * 72)
+    print(f"Resume skip={train_cfg.resume_skip_completed} (configuration and data hashes required)")
 
     resume_metric_rows: List[Dict[str, object]] = []
     resume_param_rows: List[Dict[str, object]] = []
@@ -1253,89 +1173,42 @@ def run_stationwise_cmaes(
     resume_history_records: List[Dict[str, object]] = []
     skipped_station_ids: set[str] = set()
 
-    if bool(train_cfg.resume_skip_completed) and station_metrics_path.exists():
+    resume_files = (station_metrics_path, station_params_path, test_timeseries_path,
+                    train_val_timeseries_path, cma_history_path)
+    if train_cfg.resume_skip_completed and all(path.is_file() for path in resume_files):
         try:
-            old_metrics = pd.read_csv(station_metrics_path)
-            if not old_metrics.empty and "Station_ID" in old_metrics.columns and "Status" in old_metrics.columns:
-                old_metrics["Station_ID"] = old_metrics["Station_ID"].astype(str)
-                m = old_metrics.copy()
-
-                if bool(train_cfg.resume_require_hash_match):
-                    if ("Config_Hash" not in m.columns) or ("Station_Data_Hash" not in m.columns):
-                        m = m.iloc[0:0]
-                    else:
-                        cfg_ok = m["Config_Hash"].astype(str) == str(config_hash)
-                        data_ok = m["Station_ID"].map(station_hash_map).fillna("") == m["Station_Data_Hash"].astype(str)
-                        m = m[cfg_ok & data_ok]
-
-                m = m[m["Status"].astype(str) == "ok"]
-                skipped_station_ids = set(m["Station_ID"].tolist())
-                resume_metric_rows = m.to_dict(orient="records")
-
-                if station_params_path.exists():
-                    old_params = pd.read_csv(station_params_path)
-                    if not old_params.empty and "Station_ID" in old_params.columns:
-                        old_params["Station_ID"] = old_params["Station_ID"].astype(str)
-                        p = old_params[old_params["Station_ID"].isin(skipped_station_ids)]
-                        if bool(train_cfg.resume_require_hash_match):
-                            if ("Config_Hash" not in p.columns) or ("Station_Data_Hash" not in p.columns):
-                                p = p.iloc[0:0]
-                            else:
-                                cfg_ok = p["Config_Hash"].astype(str) == str(config_hash)
-                                data_ok = p["Station_ID"].map(station_hash_map).fillna("") == p["Station_Data_Hash"].astype(str)
-                                p = p[cfg_ok & data_ok]
-                        resume_param_rows = p.to_dict(orient="records")
-
-                if test_timeseries_path.exists():
-                    old_ts = pd.read_parquet(test_timeseries_path)
-                    if not old_ts.empty and "Station_ID" in old_ts.columns:
-                        old_ts["Station_ID"] = old_ts["Station_ID"].astype(str)
-                        t = old_ts[old_ts["Station_ID"].isin(skipped_station_ids)]
-                        if bool(train_cfg.resume_require_hash_match):
-                            if ("Config_Hash" not in t.columns) or ("Station_Data_Hash" not in t.columns):
-                                t = t.iloc[0:0]
-                            else:
-                                cfg_ok = t["Config_Hash"].astype(str) == str(config_hash)
-                                data_ok = t["Station_ID"].map(station_hash_map).fillna("") == t["Station_Data_Hash"].astype(str)
-                                t = t[cfg_ok & data_ok]
-                        resume_test_ts_records = t.to_dict(orient="records")
-
-                if train_val_timeseries_path.exists():
-                    old_tv = pd.read_parquet(train_val_timeseries_path)
-                    if not old_tv.empty and "Station_ID" in old_tv.columns:
-                        old_tv["Station_ID"] = old_tv["Station_ID"].astype(str)
-                        tv = old_tv[old_tv["Station_ID"].isin(skipped_station_ids)]
-                        if bool(train_cfg.resume_require_hash_match):
-                            if ("Config_Hash" not in tv.columns) or ("Station_Data_Hash" not in tv.columns):
-                                tv = tv.iloc[0:0]
-                            else:
-                                cfg_ok = tv["Config_Hash"].astype(str) == str(config_hash)
-                                data_ok = tv["Station_ID"].map(station_hash_map).fillna("") == tv["Station_Data_Hash"].astype(str)
-                                tv = tv[cfg_ok & data_ok]
-                        resume_train_val_ts_records = tv.to_dict(orient="records")
-
-                if cma_history_path.exists():
-                    old_hist = pd.read_csv(cma_history_path)
-                    if not old_hist.empty and "Station_ID" in old_hist.columns:
-                        old_hist["Station_ID"] = old_hist["Station_ID"].astype(str)
-                        h = old_hist[old_hist["Station_ID"].isin(skipped_station_ids)]
-                        if bool(train_cfg.resume_require_hash_match):
-                            if ("Config_Hash" not in h.columns) or ("Station_Data_Hash" not in h.columns):
-                                h = h.iloc[0:0]
-                            else:
-                                cfg_ok = h["Config_Hash"].astype(str) == str(config_hash)
-                                data_ok = h["Station_ID"].map(station_hash_map).fillna("") == h["Station_Data_Hash"].astype(str)
-                                h = h[cfg_ok & data_ok]
-                        resume_history_records = h.to_dict(orient="records")
-
-        except Exception as exc:
-            print(f"[Resume] Failed to read historical results, falling back to full recompute: {type(exc).__name__}: {exc}")
-            resume_metric_rows = []
-            resume_param_rows = []
-            resume_test_ts_records = []
-            resume_train_val_ts_records = []
-            resume_history_records = []
-            skipped_station_ids = set()
+            old = [
+                pd.read_parquet(path) if path.suffix == ".parquet"
+                else pd.read_csv(path, dtype={"Station_ID": str})
+                for path in resume_files
+            ]
+            matched = [
+                table.loc[
+                    table["Config_Hash"].eq(config_hash)
+                    & table["Station_ID"].map(station_hash_map).eq(table["Station_Data_Hash"])
+                ]
+                for table in old
+            ]
+            matched[0] = matched[0][matched[0]["Status"].eq("ok")]
+            skipped_station_ids = set.intersection(*(set(table["Station_ID"]) for table in matched))
+            for station in station_list:
+                station_id = station.station_id
+                if station_id in skipped_station_ids and (
+                    matched[2]["Station_ID"].eq(station_id).sum() != len(station.test_dates)
+                    or matched[3]["Station_ID"].eq(station_id).sum() != len(station.train_dates) + len(station.val_dates)
+                ):
+                    skipped_station_ids.remove(station_id)
+            (resume_metric_rows, resume_param_rows, resume_test_ts_records,
+             resume_train_val_ts_records, resume_history_records) = [
+                table[table["Station_ID"].isin(skipped_station_ids)].to_dict("records")
+                for table in matched
+            ]
+            historical_clusters = old[4][
+                old[4]["Config_Hash"].eq(config_hash) & old[4]["Station_Data_Hash"].eq("cluster_pretrain")
+            ]
+            resume_history_records.extend(historical_clusters.to_dict("records"))
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"[Resume] Recomputing because historical outputs could not be verified: {exc}")
 
     pending_stations = [s for s in station_list if str(s.station_id) not in skipped_station_ids]
     print(
@@ -1346,7 +1219,7 @@ def run_stationwise_cmaes(
     warmstart_map: Dict[int, np.ndarray] = {}
     warm_hist: List[Dict[str, object]] = []
     if len(pending_stations) > 0:
-        warmstart_map, warm_hist = _build_cluster_warmstarts(station_list=pending_stations, cfg_dict=cfg_dict)
+        warmstart_map, warm_hist = _build_cluster_warmstarts(station_list=station_list, cfg_dict=cfg_dict)
         for h in warm_hist:
             h["Config_Hash"] = str(config_hash)
             h["Station_Data_Hash"] = "cluster_pretrain"
@@ -1506,7 +1379,12 @@ def run_stationwise_cmaes(
         )
 
     metric_value_cols = ["NSE", "KGE", "RMSE", "Bias", "Bias_Relative", "ubRMSE"]
-    metric_required_cols = ["Station_ID", "Cluster_ID", "Performance_Group", "f_veg"]
+    audit_keys = ["Config_Hash", "Station_Data_Hash"]
+    metric_required_cols = [
+        "Station_ID", "Cluster_ID", "Performance_Group", "f_veg", "Status", "Message",
+        "Best_Loss", "Train_N", "Val_N", "Test_N", "CMA_Evals", "CMA_Generations",
+        "Balance_Daily_Max_Abs_mm", "Balance_Cumulative_mm", *audit_keys,
+    ]
     for phase in ("Train", "Val", "Test"):
         for metric_name in metric_value_cols:
             metric_required_cols.append(f"{phase}_{metric_name}")
@@ -1523,7 +1401,7 @@ def run_stationwise_cmaes(
     perf_map = dict(zip(metrics_export_df.get("Station_ID", pd.Series(dtype=str)).astype(str), metrics_export_df.get("Performance_Group", pd.Series(dtype=str)).astype(str)))
     if "Performance_Group" not in params_df.columns and not params_df.empty:
         params_df["Performance_Group"] = params_df["Station_ID"].astype(str).map(perf_map).fillna("Failed")
-    param_required_cols = ["Station_ID", "Cluster_ID", "Performance_Group"] + list(parameter_names())
+    param_required_cols = ["Station_ID", "Cluster_ID", "Performance_Group", *audit_keys, *PARAM_NAMES]
     for col in param_required_cols:
         if col not in params_df.columns:
             params_df[col] = np.nan
@@ -1536,7 +1414,7 @@ def run_stationwise_cmaes(
         test_ts_df["Date"] = pd.to_datetime(test_ts_df["Date"], errors="coerce")
         test_ts_df = test_ts_df.dropna(subset=["Date"])
         test_ts_df = test_ts_df.sort_values(["Cluster_ID", "Station_ID", "Date"], kind="mergesort").reset_index(drop=True)
-    test_required_cols = ["Station_ID", "Cluster_ID", "Performance_Group", "Date", "Obs", "Pred"]
+    test_required_cols = ["Station_ID", "Cluster_ID", "Performance_Group", "Date", "Obs", "Pred", "P", *OUTPUT_NAMES, *audit_keys]
     for col in test_required_cols:
         if col not in test_ts_df.columns:
             test_ts_df[col] = np.nan
@@ -1548,51 +1426,37 @@ def run_stationwise_cmaes(
             train_val_ts_df["Performance_Group"] = train_val_ts_df["Station_ID"].astype(str).map(perf_map).fillna("Failed")
         train_val_ts_df["Date"] = pd.to_datetime(train_val_ts_df["Date"], errors="coerce")
         train_val_ts_df = train_val_ts_df.dropna(subset=["Date"])
-        train_val_ts_df = train_val_ts_df.sort_values(["Cluster_ID", "Station_ID", "Phase", "Date"], kind="mergesort").reset_index(drop=True)
-    train_val_required_cols = ["Station_ID", "Cluster_ID", "Performance_Group", "Phase", "Date", "Obs", "Pred"]
+        train_val_ts_df = train_val_ts_df.sort_values(["Cluster_ID", "Station_ID", "Date"], kind="mergesort").reset_index(drop=True)
+    train_val_required_cols = ["Phase", *test_required_cols]
     for col in train_val_required_cols:
         if col not in train_val_ts_df.columns:
             train_val_ts_df[col] = np.nan
     train_val_ts_export_df = train_val_ts_df.loc[:, train_val_required_cols].copy()
 
     hist_df = pd.DataFrame(history_records)
-    hist_export_df = pd.DataFrame(columns=["Station_ID", "Cluster_ID", "Generation", "Best_Loss", "Sigma"])
-    if not hist_df.empty:
-        hist_work = hist_df.copy()
-        if "Station_ID" in hist_work.columns:
-            hist_work = hist_work[~hist_work["Station_ID"].astype(str).str.startswith("cluster_")]
-        if not hist_work.empty:
-            if "Generation" in hist_work.columns:
-                hist_work["Generation"] = pd.to_numeric(hist_work["Generation"], errors="coerce")
-            else:
-                hist_work["Generation"] = pd.to_numeric(hist_work.get("generation", np.nan), errors="coerce")
+    for old_key, new_key in (("generation", "Generation"), ("global_best_loss", "Best_Loss"), ("sigma", "Sigma")):
+        if old_key in hist_df:
+            new_values = hist_df.pop(old_key)
+            hist_df[new_key] = new_values.combine_first(hist_df[new_key]) if new_key in hist_df else new_values
+    history_cols = ["Station_ID", "Cluster_ID", "Phase", "Restart", "Generation", "Best_Loss", "Sigma", *audit_keys]
+    hist_export_df = hist_df.reindex(columns=history_cols).drop_duplicates(
+        subset=["Station_ID", "Phase", "Restart", "Generation", *audit_keys], keep="last"
+    )
 
-            if "Best_Loss" in hist_work.columns:
-                hist_work["Best_Loss"] = pd.to_numeric(hist_work["Best_Loss"], errors="coerce")
-            elif "global_best_loss" in hist_work.columns:
-                hist_work["Best_Loss"] = pd.to_numeric(hist_work["global_best_loss"], errors="coerce")
-            else:
-                hist_work["Best_Loss"] = pd.to_numeric(hist_work.get("generation_best_loss", np.nan), errors="coerce")
-
-            if "Sigma" in hist_work.columns:
-                hist_work["Sigma"] = pd.to_numeric(hist_work["Sigma"], errors="coerce")
-            else:
-                hist_work["Sigma"] = pd.to_numeric(hist_work.get("sigma", np.nan), errors="coerce")
-
-            for col in ["Station_ID", "Cluster_ID", "Generation", "Best_Loss", "Sigma"]:
-                if col not in hist_work.columns:
-                    hist_work[col] = np.nan
-            hist_export_df = hist_work.loc[:, ["Station_ID", "Cluster_ID", "Generation", "Best_Loss", "Sigma"]].copy()
-            hist_export_df = hist_export_df.sort_values(["Cluster_ID", "Station_ID", "Generation"], kind="mergesort").reset_index(drop=True)
-
-    metrics_export_df.to_csv(station_metrics_path, index=False, encoding="utf-8-sig")
-    params_export_df.to_csv(station_params_path, index=False, encoding="utf-8-sig")
-    hist_export_df.to_csv(cma_history_path, index=False, encoding="utf-8-sig")
-    try:
-        test_ts_export_df.to_parquet(test_timeseries_path, index=False, engine="pyarrow")
-        train_val_ts_export_df.to_parquet(train_val_timeseries_path, index=False, engine="pyarrow")
-    except ImportError as exc:
-        raise RuntimeError("Failed to export Parquet: please install pyarrow") from exc
+    # 先写临时文件再替换，续跑仅复用通过哈希与交叉文件核验的记录。
+    for frame, path in (
+        (metrics_export_df, station_metrics_path), (params_export_df, station_params_path),
+        (hist_export_df, cma_history_path), (test_ts_export_df, test_timeseries_path),
+        (train_val_ts_export_df, train_val_timeseries_path),
+    ):
+        temp_path = path.with_name(path.name + ".tmp")
+        if path.suffix == ".parquet":
+            floats = frame.select_dtypes(include=["float64"]).columns
+            frame = frame.astype(dict.fromkeys(floats, "float32"))
+            frame.to_parquet(temp_path, index=False, engine="pyarrow", compression="zstd", compression_level=3)
+        else:
+            frame.to_csv(temp_path, index=False, encoding="utf-8-sig")
+        temp_path.replace(path)
 
     elapsed_total = float(time.perf_counter() - start_time)
     group_order = ["Excellent", "Good", "Poor", "Failed"]
@@ -1610,7 +1474,7 @@ def run_stationwise_cmaes(
 
     cluster_groups: Dict[str, Dict[str, object]] = {}
     cluster_numeric = pd.to_numeric(metrics_export_df.get("Cluster_ID", pd.Series(dtype=float)), errors="coerce")
-    for cluster_id in range(1, 8):
+    for cluster_id in sorted(cluster_numeric.dropna().astype(int).unique()):
         mask = cluster_numeric == float(cluster_id)
         sub = metrics_export_df.loc[mask]
         sub_total = int(sub.shape[0])
@@ -1640,6 +1504,15 @@ def run_stationwise_cmaes(
             "total_wall_seconds": float(elapsed_total),
             "stations_per_minute": float(max(pending_total, 0) / max(elapsed_total, 1.0) * 60.0),
             "simulation_backend": str(sim_backend),
+            "process_outputs": PROCESS_OUTPUTS,
+            "max_daily_abs_balance_mm": (
+                float(metrics_export_df["Balance_Daily_Max_Abs_mm"].max())
+                if metrics_export_df["Balance_Daily_Max_Abs_mm"].notna().any() else None
+            ),
+            "max_cumulative_abs_balance_mm": (
+                float(metrics_export_df["Balance_Cumulative_mm"].abs().max())
+                if metrics_export_df["Balance_Cumulative_mm"].notna().any() else None
+            ),
             "config_hash": str(config_hash),
         },
     }

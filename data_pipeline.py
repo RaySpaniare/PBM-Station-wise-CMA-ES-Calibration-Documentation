@@ -91,16 +91,16 @@ def _attach_cluster_id(df: pd.DataFrame, cfg: DataConfig) -> pd.DataFrame:
 
     if local_cluster_col is not None:
         cluster_raw = pd.to_numeric(work[local_cluster_col], errors="coerce")
-        if cluster_raw.isna().any():
+        if not np.isfinite(cluster_raw).all() or not cluster_raw.mod(1).eq(0).all():
             raise ValueError(f"Main table cluster column {local_cluster_col} contains non-parsable values")
         work["__cluster_id"] = cluster_raw.astype(np.int64)
         return work
 
     cluster_csv = Path(cfg.cluster_csv_path)
-    if not cluster_csv.exists():
+    if not cfg.cluster_csv_path or not cluster_csv.is_file():
         raise FileNotFoundError(f"Main table lacks a cluster column and cluster CSV not found: {cluster_csv}")
 
-    cluster_df = pd.read_csv(cluster_csv)
+    cluster_df = pd.read_csv(cluster_csv, dtype={cfg.cluster_csv_station_col: str})
     _require_columns(cluster_df, [cfg.cluster_csv_station_col])
 
     cluster_col = cfg.cluster_csv_cluster_col
@@ -111,6 +111,8 @@ def _attach_cluster_id(df: pd.DataFrame, cfg: DataConfig) -> pd.DataFrame:
     map_df = cluster_df[[cfg.cluster_csv_station_col, cluster_col]].dropna().copy()
     map_df[cfg.cluster_csv_station_col] = map_df[cfg.cluster_csv_station_col].astype(str).str.strip()
     map_df["__station_norm"] = map_df[cfg.cluster_csv_station_col].map(_normalize_station_id)
+    if map_df.groupby("__station_norm")[cluster_col].nunique().gt(1).any():
+        raise ValueError("Cluster CSV has conflicting labels for a station.")
     map_df = map_df.drop_duplicates(subset=["__station_norm"], keep="first")
 
     work["__station_norm"] = work[cfg.station_col].astype(str).map(_normalize_station_id)
@@ -132,21 +134,12 @@ def _attach_cluster_id(df: pd.DataFrame, cfg: DataConfig) -> pd.DataFrame:
         raise ValueError(f"Cluster mapping failed; the following stations lack cluster_id: {miss_sites}")
 
     cluster_raw = pd.to_numeric(merged[cluster_col], errors="coerce")
-    if cluster_raw.isna().any():
+    if not np.isfinite(cluster_raw).all() or not cluster_raw.mod(1).eq(0).all():
         raise ValueError("Cluster mapping produced non-parsable cluster values")
 
     merged["__cluster_id"] = cluster_raw.astype(np.int64)
     merged = merged.drop(columns=["__station_norm"]) if "__station_norm" in merged.columns else merged
     return merged
-
-
-def _ensure_celsius(temp_values: np.ndarray) -> np.ndarray:
-    arr = temp_values.astype(np.float32, copy=True)
-    finite = arr[np.isfinite(arr)]
-    # If median is very large (e.g. Kelvin values near 300), convert to Celsius.
-    if finite.size and float(np.median(finite)) > 120.0:
-        arr = arr - 273.15
-    return arr
 
 
 def _split_lengths(total_days: int, train_ratio: float, val_ratio: float) -> Tuple[int, int, int]:
@@ -185,9 +178,13 @@ def build_station_split_data(df: pd.DataFrame, cfg: DataConfig) -> Tuple[List[St
     _require_columns(df, required)
 
     ratio_sum = float(cfg.train_ratio + cfg.val_ratio + cfg.test_ratio)
-    if abs(ratio_sum - 1.0) > 1e-6:
+    if not all(0 < ratio < 1 for ratio in (cfg.train_ratio, cfg.val_ratio, cfg.test_ratio)) or abs(ratio_sum - 1.0) > 1e-6:
         raise ValueError("train_ratio + val_ratio + test_ratio must sum to 1")
 
+    if cfg.temperature_unit not in {"celsius", "kelvin"}:
+        raise ValueError("temperature_unit must be celsius or kelvin.")
+    if cfg.min_days_per_station < 3 or (cfg.strict_cluster_count and cfg.expected_cluster_count < 1):
+        raise ValueError("Check the minimum station length and expected cluster count.")
     align_start = pd.Timestamp(cfg.align_start_date)
     align_end = pd.Timestamp(cfg.align_end_date)
     if align_end < align_start:
@@ -195,8 +192,10 @@ def build_station_split_data(df: pd.DataFrame, cfg: DataConfig) -> Tuple[List[St
     required_span_days = int((align_end - align_start).days + 1)
 
     work = _attach_cluster_id(df=df, cfg=cfg)
-    work[cfg.date_col] = pd.to_datetime(work[cfg.date_col], errors="coerce")
-    work = work.dropna(subset=[cfg.date_col])
+    work[cfg.date_col] = pd.to_datetime(work[cfg.date_col], errors="raise").dt.normalize()
+    if work[cfg.date_col].isna().any() or work[cfg.station_col].isna().any():
+        raise ValueError("Each input row requires a station ID and date.")
+    calendar = pd.date_range(align_start, align_end, freq="D")
     work = work.sort_values([cfg.station_col, cfg.date_col], kind="mergesort")
 
     total_clusters = sorted(int(v) for v in work["__cluster_id"].dropna().astype(np.int64).unique().tolist())
@@ -261,76 +260,33 @@ def build_station_split_data(df: pd.DataFrame, cfg: DataConfig) -> Tuple[List[St
             )
             continue
 
-        span_days = int((station_df[cfg.date_col].max() - station_df[cfg.date_col].min()).days + 1)
-        if span_days < required_span_days:
+        # 物理状态逐日推进。缺日或重复日期不能当作连续的一天。
+        if not pd.DatetimeIndex(station_df[cfg.date_col]).equals(calendar):
             stats["skipped_time_window_station_count"] += 1
-            warnings.warn(
-                f"Station {station_id} covers insufficient days in the alignment window ({span_days}/{required_span_days}) and was skipped",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+            warnings.warn(f"Station {station_id} has missing or duplicate dates and was skipped.", RuntimeWarning)
             continue
-
-        # Missing-value sanitization: convert to numeric, forward-fill, then drop remaining NaNs.
-        numeric_cols = [
-            cfg.precip_col,
-            cfg.temp_col,
-            cfg.pet_col,
-            cfg.runoff_col,
-            cfg.day_length_col,
-            cfg.fveg_col,
-        ]
-        for col in numeric_cols:
-            station_df[col] = pd.to_numeric(station_df[col], errors="coerce")
-
-        if bool(cfg.fill_missing_with_ffill):
-            station_df[numeric_cols] = station_df[numeric_cols].ffill()
-
-        station_df = station_df.dropna(
-            subset=[
-                cfg.precip_col,
-                cfg.temp_col,
-                cfg.pet_col,
-                cfg.runoff_col,
-                cfg.day_length_col,
-            ]
-        )
-        if station_df.empty:
-            stats["skipped_missing_station_count"] += 1
-            warnings.warn(
-                f"Station {station_id} has too many missing key fields and was skipped",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            continue
-
-        total_days = int(station_df.shape[0])
-        if total_days < int(cfg.min_days_per_station):
+        total_days = len(station_df)
+        if total_days < cfg.min_days_per_station:
             stats["skipped_short_station_count"] += 1
             continue
 
-        # Clip extreme values to configured physical ranges to protect optimization.
-        p_arr = np.clip(
-            station_df[[cfg.precip_col]].to_numpy(dtype=np.float32),
-            float(cfg.clip_precip_min),
-            float(cfg.clip_precip_max),
-        )
-        t_arr = _ensure_celsius(station_df[[cfg.temp_col]].to_numpy(dtype=np.float32))
-        t_arr = np.clip(t_arr, float(cfg.clip_temp_min_c), float(cfg.clip_temp_max_c))
-        pet_arr = np.clip(station_df[[cfg.pet_col]].to_numpy(dtype=np.float32), float(cfg.clip_pet_min), np.inf)
-        day_len_arr = np.clip(station_df[[cfg.day_length_col]].to_numpy(dtype=np.float32), 0.0, 1.0)
-        forcings = np.concatenate([p_arr, t_arr, pet_arr, day_len_arr], axis=1)
+        forcing_columns = [cfg.precip_col, cfg.temp_col, cfg.pet_col, cfg.day_length_col]
+        forcings = station_df[forcing_columns].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+        if cfg.temperature_unit == "kelvin":
+            forcings[:, 1] -= 273.15
+        cover = pd.to_numeric(station_df[cfg.fveg_col], errors="coerce").to_numpy(dtype=np.float64)
+        if (not np.isfinite(forcings).all() or np.any(forcings[:, (0, 2, 3)] < 0)
+                or np.any(forcings[:, 3] > 1) or not np.isfinite(cover).all()
+                or np.any((cover < 0) | (cover > 1)) or not np.allclose(cover, cover[0], rtol=0, atol=1e-12)):
+            stats["skipped_missing_station_count"] += 1
+            warnings.warn(f"Station {station_id} has invalid forcing or nonconstant canopy cover and was skipped.", RuntimeWarning)
+            continue
 
-        qobs = np.clip(
-            station_df[cfg.runoff_col].to_numpy(dtype=np.float64),
-            float(cfg.clip_runoff_min),
-            float(cfg.clip_runoff_max),
-        )
+        # 径流缺测不影响物理递推，也不能被填补为有效观测。
+        qobs = pd.to_numeric(station_df[cfg.runoff_col], errors="coerce").to_numpy(dtype=np.float64)
+        qobs = np.where(np.isfinite(qobs) & (qobs >= 0), qobs, np.nan)
         dates = station_df[cfg.date_col].to_numpy()
-
-        fveg_vals = station_df[cfg.fveg_col].to_numpy(dtype=np.float32)
-        fveg_val = float(np.nanmedian(fveg_vals)) if np.any(np.isfinite(fveg_vals)) else 0.5
-        fveg_val = float(np.clip(fveg_val, 0.0, 1.0))
+        fveg_val = float(cover[0])
 
         n_train, n_val, n_test = _split_lengths(
             total_days=total_days,
@@ -362,12 +318,9 @@ def build_station_split_data(df: pd.DataFrame, cfg: DataConfig) -> Tuple[List[St
     stats["accepted_cluster_count"] = int(len(accepted_clusters))
     stats["accepted_cluster_labels"] = accepted_clusters
 
-    if bool(cfg.strict_cluster_count) and len(accepted_clusters) != int(cfg.expected_cluster_count):
-        warnings.warn(
-            f"Cluster count after filtering is abnormal: only {len(accepted_clusters)} clusters remain, expected {int(cfg.expected_cluster_count)}."
-            f" Filtered cluster labels: {accepted_clusters}. Continuing execution with station-skipping rules.",
-            RuntimeWarning,
-            stacklevel=2,
+    if cfg.strict_cluster_count and len(accepted_clusters) != cfg.expected_cluster_count:
+        raise ValueError(
+            f"Expected {cfg.expected_cluster_count} clusters after filtering; retained {accepted_clusters}."
         )
 
     station_data.sort(key=lambda x: x.station_id)
